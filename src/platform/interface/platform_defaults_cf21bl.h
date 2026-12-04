@@ -116,7 +116,7 @@
 #define PID_VEL_X_KFF 0.0f
 
 #define PID_VEL_Y_KP 25.0f
-#define PID_VEL_Y_KI 1.0f
+#define PID_VEL_Y_KI 0.0f // Y position DOB supplies disturbance compensation
 #define PID_VEL_Y_KD 0.0f
 #define PID_VEL_Y_KFF 0.0f
 

@@ -32,6 +32,7 @@
 #include "pid.h"
 #include "num.h"
 #include "position_controller.h"
+#include "position_y_dob.h"
 #include "platform_defaults.h"
 
 
@@ -74,6 +75,22 @@ static float velMaxOverhead = 1.10f;
 
 static const float thrustScale = 1000.0f;
 static uint8_t velocityFrameMode = velocityFrameYawAligned;
+
+// World-Y position-loop compensation only; opt in through experiment config.
+static uint8_t yDobEnable = 0;
+static float yDobCutoffHz = 0.5f;
+static float yDobVelocityTau = 0.4f;
+static float yDobMaxCorrection = 0.15f; // [m/s] equivalent velocity input
+static PositionYDob yDob;
+static uint8_t yDobActive;
+static bool yDobDownstreamSaturated;
+
+static void resetYPositionDob(void)
+{
+  positionYDobReset(&yDob);
+  yDobActive = 0;
+  yDobDownstreamSaturated = false;
+}
 
 #define DT (float)(1.0f/POSITION_RATE)
 static bool posFiltEnable = PID_POS_XY_FILT_ENABLE;
@@ -230,6 +247,7 @@ static void refreshPositionControllerFiltersIfNeeded(void)
 
 void positionControllerInit()
 {
+  resetYPositionDob();
   pidInit(&this.pidX.pid, this.pidX.setpoint, this.pidX.pid.kp, this.pidX.pid.ki, this.pidX.pid.kd,
       this.pidX.pid.kff, this.pidX.pid.dt, POSITION_RATE, posFiltCutoff, posFiltEnable);
   pidInit(&this.pidY.pid, this.pidY.setpoint, this.pidY.pid.kp, this.pidY.pid.ki, this.pidY.pid.kd,
@@ -309,6 +327,18 @@ void positionController(float* thrust, attitude_t *attitude, const setpoint_t *s
     state_body_y = -state->position.x * sinyaw + state->position.y * cosyaw;
   }
 
+  // Correct only the position controller's WORLD-Y velocity reference.
+  // Direct velocity/manual control and yaw-aligned PID do not use this DOB.
+  const bool useYDob = yDobEnable != 0 && velocityFrameMode == velocityFrameWorld &&
+    setpoint->mode.y == modeAbs && setpoint->mode.x != modeDisable &&
+    setpoint->mode.z != modeDisable && setpoint->mode.roll != modeVelocity &&
+    setpoint->mode.pitch != modeVelocity;
+  setpoint_velocity.y = positionYDobUpdate(&yDob, useYDob,
+    yDobDownstreamSaturated, state->velocity.y, setpoint_velocity.y,
+    DT, yDobCutoffHz, yDobVelocityTau, yDobMaxCorrection,
+    this.pidY.pid.outputLimit);
+  yDobActive = yDob.initialized ? 1 : 0;
+
   velocityController(thrust, attitude, &setpoint_velocity, state);
 }
 
@@ -360,6 +390,19 @@ void velocityController(float* thrust, attitude_t *attitude, const Axis3f* setpo
   attitude->roll  = constrain(attitude->roll,  -rLimit, rLimit);
   attitude->pitch = constrain(attitude->pitch, -pLimit, pLimit);
 
+  // Include the inner velocity PID limit AND the later body-angle limits.
+  // A limit on either body axis can reduce achievable world-Y acceleration.
+  const float rawVY = this.pidVY.pid.outP + this.pidVY.pid.outI +
+    this.pidVY.pid.outD + this.pidVY.pid.outFF;
+  const float rawVX = this.pidVX.pid.outP + this.pidVX.pid.outI +
+    this.pidVX.pid.outD + this.pidVX.pid.outFF;
+  yDobDownstreamSaturated =
+    !isfinite(rawVY) || !isfinite(rawVX) ||
+    fabsf(rawVY) > this.pidVY.pid.outputLimit ||
+    fabsf(rawVX) > this.pidVX.pid.outputLimit ||
+    fabsf(rollCmd - attitude->roll) > 1e-5f ||
+    fabsf(pitchCmd - attitude->pitch) > 1e-5f;
+
   // Thrust
   float thrustRaw = runPid(state->velocity.z, &this.pidVZ, setpoint_velocity->z, DT);
   // Scale the thrust and add feed forward term
@@ -374,6 +417,7 @@ void velocityController(float* thrust, attitude_t *attitude, const Axis3f* setpo
 
 void positionControllerResetAllPID(float xActual, float yActual, float zActual)
 {
+  resetYPositionDob();
   pidReset(&this.pidX.pid, xActual);
   pidReset(&this.pidY.pid, yActual);
   pidReset(&this.pidZ.pid, zActual);
@@ -383,6 +427,7 @@ void positionControllerResetAllPID(float xActual, float yActual, float zActual)
 }
 
 void positionControllerResetAllfilters() {
+  resetYPositionDob();
   filterReset(&this.pidX.pid, POSITION_RATE, posFiltCutoff, posFiltEnable);
   filterReset(&this.pidY.pid, POSITION_RATE, posFiltCutoff, posFiltEnable);
   filterReset(&this.pidZ.pid, POSITION_RATE, posZFiltCutoff, posZFiltEnable);
@@ -396,6 +441,15 @@ void positionControllerResetAllfilters() {
  *
  * Note: rename to posCtrlPID ?
  */
+// All Y-DOB values except active are in m/s; hat is not a force estimate.
+LOG_GROUP_START(posYDob)
+LOG_ADD(LOG_FLOAT, hat, &yDob.estimate)
+LOG_ADD(LOG_FLOAT, corr, &yDob.correction)
+LOG_ADD(LOG_FLOAT, base, &yDob.baseCommand)
+LOG_ADD(LOG_FLOAT, cmd, &yDob.command)
+LOG_ADD(LOG_UINT8, active, &yDobActive)
+LOG_GROUP_STOP(posYDob)
+
 LOG_GROUP_START(posCtl)
 
 /**
@@ -645,6 +699,12 @@ PARAM_GROUP_STOP(velCtlPid)
  * in the body-yaw-aligned X & Y and global Z directions.
  */
 PARAM_GROUP_START(posCtlPid)
+// DOB around the Y inner velocity plant 1/(tau*s+1), Q=(w/(s+w))^2.
+// Active only with velCtlPid.frameMode=1 and absolute Y position control.
+PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, yDobEn, &yDobEnable)
+PARAM_ADD(PARAM_FLOAT | PARAM_PERSISTENT, yDobHz, &yDobCutoffHz)
+PARAM_ADD(PARAM_FLOAT | PARAM_PERSISTENT, yDobTau, &yDobVelocityTau)
+PARAM_ADD(PARAM_FLOAT | PARAM_PERSISTENT, yDobMax, &yDobMaxCorrection)
 /**
  * @brief Proportional gain for the position PID in the body-yaw-aligned X direction
  */
